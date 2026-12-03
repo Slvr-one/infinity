@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 infinity-agent-core = { path = "../infinity-agent-core", version = "^0.2.0" }
+infinity-tool-output = { path = "../infinity-tool-output", version = "^0.1.0" }
 infinity-provider-protocol = { path = "../infinity-provider-protocol", version = "^0.2.0" }
 infinity-protocol = { path = "../infinity-protocol", version = "^0.2.0" }
 rap-protocol = { path = "../rap-protocol", version = "^0.2.0" }

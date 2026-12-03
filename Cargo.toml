@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/infinity-agent-core",
+    "crates/infinity-tool-output",
     "crates/infinity-agent-lambda",
     "crates/infinity-mcp-bridge",
     "crates/infinity-rap-bridge",

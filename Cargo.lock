@@ -2737,6 +2737,7 @@ dependencies = [
  "infinity-protocol",
  "infinity-provider-protocol",
  "infinity-rap-bridge",
+ "infinity-tool-output",
  "insta",
  "nix",
  "rap-client",
@@ -2766,6 +2767,7 @@ dependencies = [
  "chrono-tz",
  "futures-util",
  "infinity-provider-protocol",
+ "infinity-tool-output",
  "insta",
  "libc",
  "rap-client",
@@ -2773,6 +2775,7 @@ dependencies = [
  "rhai",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2836,6 +2839,7 @@ dependencies = [
  "infinity-protocol",
  "infinity-provider-protocol",
  "infinity-rap-bridge",
+ "infinity-tool-output",
  "insta",
  "nix",
  "playwright-rs",
@@ -3000,6 +3004,16 @@ dependencies = [
  "stageleft_tool",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "infinity-tool-output"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -4213,6 +4227,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
+ "infinity-tool-output",
  "rap-protocol",
  "serde",
  "serde_json",
@@ -4714,6 +4729,7 @@ dependencies = [
  "axum",
  "base64",
  "clap",
+ "infinity-tool-output",
  "insta",
  "nix",
  "rap-client",

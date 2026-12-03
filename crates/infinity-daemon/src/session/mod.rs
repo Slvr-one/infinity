@@ -58,6 +58,10 @@ pub struct SessionManagerConfig {
     /// (`~/.infinity/rap.json` in production). `None` disables user-level
     /// RAP servers, so sessions only boot servers from their cwd config.
     pub user_rap_config: Option<PathBuf>,
+    /// Directory where each session's effective tool-policy snapshot is
+    /// written for its command tool servers (`~/.infinity/policy` in
+    /// production). Must not be under a session's cwd.
+    pub tool_policy_dir: PathBuf,
     /// Source of session/thread ids. Production uses random UUIDs
     /// ([`crate::ids::UuidIdSource`]); tests use
     /// [`crate::ids::SequentialIdSource`] so ids rendered in UIs are
@@ -131,6 +135,7 @@ impl SessionManager {
                 state_dir,
                 callback_url,
                 user_rap_config: Some(config::user_config_path()?),
+                tool_policy_dir: config::policy_snapshot_dir()?,
                 id_source: Arc::new(crate::ids::UuidIdSource),
             },
             providers,
@@ -166,6 +171,7 @@ impl SessionManager {
             state_dir,
             callback_url,
             user_rap_config,
+            tool_policy_dir,
             id_source,
         } = config;
         let catalog = Arc::new(ModelCatalog::new(providers, provider_failures).await?);
@@ -243,6 +249,7 @@ impl SessionManager {
             conversation_store.clone(),
             session_store.clone(),
             user_rap_config,
+            tool_policy_dir,
             subscriber_map.clone(),
         );
 

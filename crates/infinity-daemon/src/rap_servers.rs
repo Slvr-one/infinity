@@ -51,8 +51,13 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// How to bring a configured RAP server up.
 enum ServerSpec {
-    /// A command spawned as a child process (`RAP_EMBEDDED=1`).
-    Command { command: String, cwd: PathBuf },
+    /// A command spawned as a child process (`RAP_EMBEDDED=1`), given the
+    /// session's effective tool-policy snapshot in `INFINITY_TOOL_POLICY_FILE`.
+    Command {
+        command: String,
+        cwd: PathBuf,
+        policy_file: PathBuf,
+    },
     /// A stdio MCP server proxied behind an in-process RAP server. The proxy
     /// owns the child process; it is booted once and kept for the daemon's
     /// lifetime.
@@ -139,12 +144,16 @@ impl ManagedRapServer {
         }
 
         let (base_url, mut child, task) = match &self.spec {
-            ServerSpec::Command { command, cwd } => {
+            ServerSpec::Command {
+                command,
+                cwd,
+                policy_file,
+            } => {
                 tracing::info!(
                     "Booting RAP server for session {}: {command}",
                     self.session_id
                 );
-                let (child, port) = spawn_rap_server(command, cwd).await?;
+                let (child, port) = spawn_rap_server(command, cwd, policy_file).await?;
                 (format!("http://127.0.0.1:{port}"), Some(child), None)
             }
             ServerSpec::Mcp { name, command, env } => {
@@ -273,10 +282,18 @@ pub async fn boot_migration_servers(
     cwd: &Path,
     user_config_path: Option<&Path>,
 ) -> Result<Vec<MigrationServer>, BoxError> {
-    let (_source_info, specs) =
-        collect_server_specs(&ThreadId::from("migration"), cwd, user_config_path)?;
+    // Migration servers are booted once and never rebooted, and a server
+    // reads its policy snapshot at startup, so the snapshot is removed once
+    // the boots are done.
+    let specs = collect_server_specs(
+        &ThreadId::from("migration"),
+        &format!("migration-{}", uuid::Uuid::new_v4()),
+        cwd,
+        user_config_path,
+        &config::policy_snapshot_dir()?,
+    )?;
     let mut servers = Vec::new();
-    for server in specs {
+    for server in specs.servers {
         let manifest = match server.ensure_up().await {
             Ok(m) => m,
             Err(e) => {
@@ -305,6 +322,14 @@ pub async fn boot_migration_servers(
             _server: server,
         });
     }
+    if let Some(snapshot) = specs.snapshot
+        && let Err(e) = std::fs::remove_file(&snapshot)
+    {
+        tracing::warn!(
+            "failed to remove migration policy snapshot {}: {e}",
+            snapshot.display()
+        );
+    }
     Ok(servers)
 }
 
@@ -320,10 +345,13 @@ pub fn migration_server_ports(servers: &[MigrationServer]) -> HashMap<String, u1
 
 /// Spawn a command-based RAP server (`RAP_EMBEDDED=1`) and wait for it to
 /// report its port on stdout. Used both by the lazy per-session server
-/// management and by the eager migration boots above.
+/// management and by the eager migration boots above. The server receives
+/// the effective tool-policy snapshot's path in
+/// [`infinity_tool_output::POLICY_FILE_ENV`].
 async fn spawn_rap_server(
     command: &str,
     cwd: &Path,
+    policy_file: &Path,
 ) -> Result<(tokio::process::Child, u16), BoxError> {
     use infinity_agent_core::tools::config::CommandServerReady;
     use std::process::Stdio;
@@ -335,6 +363,7 @@ async fn spawn_rap_server(
     let mut child = tokio::process::Command::new("sh")
         .args(["-c", command])
         .env("RAP_EMBEDDED", "1")
+        .env(infinity_tool_output::POLICY_FILE_ENV, policy_file)
         .current_dir(&working_dir)
         // Ensure all children are in the the same process group. We will send SIGINT to the entire
         // group during shutdown.
@@ -434,6 +463,8 @@ pub struct SessionRapManager {
     conversation_store: PersistentConversationStore,
     session_store: SessionStoreHandle,
     user_rap_config: Option<PathBuf>,
+    /// Directory of the sessions' effective tool-policy snapshots.
+    tool_policy_dir: PathBuf,
     /// Used to surface boot progress to the session's subscribers.
     subscriber_map: SubscriberMap,
     /// Sessions whose servers have been shut down at least once (observable
@@ -446,6 +477,7 @@ impl SessionRapManager {
         conversation_store: PersistentConversationStore,
         session_store: SessionStoreHandle,
         user_rap_config: Option<PathBuf>,
+        tool_policy_dir: PathBuf,
         subscriber_map: SubscriberMap,
     ) -> Self {
         Self {
@@ -453,6 +485,7 @@ impl SessionRapManager {
             conversation_store,
             session_store,
             user_rap_config,
+            tool_policy_dir,
             subscriber_map,
             shutdown_log: Rc::new(std::cell::RefCell::new(Vec::new())),
         }
@@ -485,10 +518,16 @@ impl SessionRapManager {
         };
 
         let mut servers: Vec<Arc<ManagedRapServer>> = Vec::new();
-        match collect_server_specs(session_id, &cwd, self.user_rap_config.as_deref()) {
-            Ok((source_info, specs)) => {
-                self.info(session_id, source_info);
-                for server in specs {
+        match collect_server_specs(
+            session_id,
+            session_id.as_ref(),
+            &cwd,
+            self.user_rap_config.as_deref(),
+            &self.tool_policy_dir,
+        ) {
+            Ok(specs) => {
+                self.info(session_id, specs.source_info);
+                for server in specs.servers {
                     servers.push(Arc::new(server));
                 }
             }
@@ -616,21 +655,41 @@ impl ThreadConfigSource<ChannelSender, SimpleHttpClient> for SessionRapManager {
     }
 }
 
-/// Read the merged RAP config for `cwd` and build the (un-booted) server
-/// handles. Also returns a human-readable line describing which config
-/// source(s) were used, for display to the session's subscribers.
+/// A session's configured servers, before booting.
+struct ServerSpecs {
+    /// Which config source(s) were used, for display to subscribers.
+    source_info: String,
+    servers: Vec<ManagedRapServer>,
+    /// The effective tool-policy snapshot passed to command servers, when
+    /// any are configured.
+    snapshot: Option<PathBuf>,
+}
+
+/// Read the RAP configs for `cwd`, resolve the effective tool policy, and
+/// build the (un-booted) server handles. When command servers are
+/// configured, the policy is written as the snapshot
+/// `<policy_dir>/<snapshot_key>.json` they receive. An invalid tool policy
+/// is an error: no servers start without a valid policy.
 fn collect_server_specs(
     session_id: &ThreadId<str>,
+    snapshot_key: &str,
     cwd: &Path,
     user_config_path: Option<&Path>,
-) -> Result<(String, Vec<ManagedRapServer>), BoxError> {
-    let (source_info, merged) = config::load_merged_rap_config(cwd, user_config_path)?;
-    let Some(merged) = merged else {
-        return Ok((source_info, Vec::new()));
-    };
+    policy_dir: &Path,
+) -> Result<ServerSpecs, BoxError> {
+    let files = config::read_rap_config_files(cwd, user_config_path)?;
+    let policy = files.tool_policy()?;
+    let (source_info, merged) = files.into_merged();
+    let tool_sets = merged.map(|c| c.tool_sets).unwrap_or_default();
+
+    let snapshot = tool_sets
+        .iter()
+        .any(|ts| matches!(ts, ToolSetConfig::ToolsetCommand { .. }))
+        .then(|| infinity_tool_output::write_snapshot(policy_dir, snapshot_key, policy.policy()))
+        .transpose()?;
 
     let mut servers = Vec::new();
-    for entry in merged.tool_sets {
+    for entry in tool_sets {
         let (id, spec) = match entry {
             ToolSetConfig::ToolsetServer { server_url, id } => {
                 (id, ServerSpec::External { url: server_url })
@@ -640,6 +699,9 @@ fn collect_server_specs(
                 ServerSpec::Command {
                     command,
                     cwd: cwd.to_path_buf(),
+                    policy_file: snapshot
+                        .clone()
+                        .expect("bug: a snapshot is written when command servers exist"),
                 },
             ),
             ToolSetConfig::McpServer {
@@ -657,5 +719,100 @@ fn collect_server_specs(
         };
         servers.push(ManagedRapServer::new(session_id.to_owned(), id, spec));
     }
-    Ok((source_info, servers))
+    Ok(ServerSpecs {
+        source_info,
+        servers,
+        snapshot,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn project(root: &Path, rap: serde_json::Value) -> PathBuf {
+        let cwd = root.join("project");
+        std::fs::create_dir_all(cwd.join(".infinity")).expect("create project config dir");
+        std::fs::write(cwd.join(".infinity").join("rap.json"), rap.to_string())
+            .expect("write project config");
+        cwd
+    }
+
+    #[tokio::test]
+    async fn tool_policy_snapshot_reaches_command_servers() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let policy_dir = root.path().join("home").join(".infinity").join("policy");
+        let seen = root.path().join("seen.json");
+        // A command server that records the policy it was given, then
+        // reports a port nothing listens on.
+        let command = format!(
+            "cat \"${}\" > '{}'; echo '{{\"port\": 1}}'",
+            infinity_tool_output::POLICY_FILE_ENV,
+            seen.display()
+        );
+        let cwd = project(
+            root.path(),
+            json!({
+                "tool_sets": [{ "type": "toolset_command", "command": command, "id": "probe" }],
+                "tool_policy": { "output": { "line_bytes": 512 }, "search": { "match_lines": 7 } },
+            }),
+        );
+
+        let specs = collect_server_specs(
+            &ThreadId::from("session-1"),
+            "session-1",
+            &cwd,
+            None,
+            &policy_dir,
+        )
+        .expect("collect server specs");
+        assert_eq!(specs.snapshot, Some(policy_dir.join("session-1.json")));
+        specs.servers[0]
+            .ensure_up()
+            .await
+            .expect_err("no manifest is served on port 1");
+
+        // The server's policy, loaded the way sandbox-local and the steering
+        // server load it, equals `infinity tools policy` readback.
+        let consumer = infinity_tool_output::load_server_policy(Some(&seen), None)
+            .expect("command server loads the snapshot");
+        assert_eq!(consumer.policy().output.line_bytes, 512);
+        let report = config::tool_policy_report(&cwd, None, Some(&policy_dir));
+        let values = |fields: Vec<infinity_tool_output::FieldReport>| {
+            fields
+                .into_iter()
+                .map(|f| (f.path, f.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(consumer.fields()), values(report.fields));
+    }
+
+    #[test]
+    fn tool_policy_invalid_project_refuses_tool_initialization() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let policy_dir = root.path().join("policy");
+        let cwd = project(
+            root.path(),
+            json!({
+                "tool_sets": [{ "type": "toolset_command", "command": "true", "id": "probe" }],
+                "tool_policy": { "output": { "result_bytes": 131072 } },
+            }),
+        );
+        let err = collect_server_specs(
+            &ThreadId::from("session-1"),
+            "session-1",
+            &cwd,
+            None,
+            &policy_dir,
+        )
+        .err()
+        .expect("broadening project policy");
+        assert!(
+            err.to_string()
+                .contains("tool_policy.output.result_bytes: may only lower"),
+            "{err}"
+        );
+        assert!(!policy_dir.exists(), "no snapshot for a refused policy");
+    }
 }

@@ -1,3 +1,4 @@
+use infinity_tool_output::ToolPolicyLayer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -68,15 +69,25 @@ pub struct CommandServerReady {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ToolsConfig {
     pub tool_sets: Vec<ToolSetConfig>,
+    /// Tool-output policy layer. In the user config it sets operator values;
+    /// in a project config it may only narrow them. Resolved separately from
+    /// [`merge`](Self::merge) (see `infinity_tool_output::ResolvedToolPolicy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<ToolPolicyLayer>,
 }
 
 impl ToolsConfig {
     pub fn empty() -> Self {
         Self {
             tool_sets: Vec::new(),
+            tool_policy: None,
         }
     }
 
+    /// Append `other`'s toolsets whose ids are not already present. Only
+    /// toolsets are merged: `self.tool_policy` is kept as is, because tool
+    /// policy layers have their own precedence (a project layer may only
+    /// narrow the user layer) and are resolved from each file separately.
     pub fn merge(&mut self, other: ToolsConfig) {
         let existing_ids: std::collections::HashSet<String> = self
             .tool_sets
@@ -119,11 +130,24 @@ impl ToolsConfig {
         Ok(config)
     }
 
+    /// Read a config file. Errors name the file and the path of the
+    /// offending field (e.g. `tool_policy: output.result_bytes: ...`).
     pub fn from_file(
         path: impl AsRef<std::path::Path>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let content = std::fs::read_to_string(path)?;
-        let config = serde_json::from_str(&content)?;
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let mut de = serde_json::Deserializer::from_str(&content);
+        let config = serde_path_to_error::deserialize(&mut de).map_err(|e| {
+            let field = e.path().to_string();
+            if field == "." {
+                format!("{}: {}", path.display(), e.inner())
+            } else {
+                format!("{}: {field}: {}", path.display(), e.inner())
+            }
+        })?;
+        de.end().map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(config)
     }
 
@@ -155,5 +179,87 @@ impl ToolsConfig {
                 _ => None,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_config(dir: &std::path::Path, json: serde_json::Value) -> std::path::PathBuf {
+        let path = dir.join("rap.json");
+        std::fs::write(&path, json.to_string()).expect("write config");
+        path
+    }
+
+    #[test]
+    fn tool_policy_round_trips_through_tools_config() {
+        let json = serde_json::json!({
+            "tool_sets": [],
+            "tool_policy": { "output": { "result_bytes": 32768 } },
+        });
+        let config: ToolsConfig = serde_json::from_value(json.clone()).expect("parse config");
+        assert!(config.tool_policy.is_some());
+        // Rewriting a config (as `infinity rap install` does) keeps the policy.
+        assert_eq!(serde_json::to_value(&config).expect("serialize"), json);
+
+        // A config without a policy is written back without one.
+        let plain = serde_json::json!({ "tool_sets": [] });
+        let config: ToolsConfig = serde_json::from_value(plain.clone()).expect("parse config");
+        assert_eq!(serde_json::to_value(&config).expect("serialize"), plain);
+    }
+
+    #[test]
+    fn tool_policy_errors_name_file_and_field() {
+        let dir = std::env::temp_dir().join(format!("tool-policy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let cases = [
+            (
+                serde_json::json!({ "tool_sets": [], "tool_policy": { "output": { "result_bytes": "64KB" } } }),
+                "tool_policy: output.result_bytes: expected an integer count of bytes without a unit suffix",
+            ),
+            (
+                serde_json::json!({ "tool_sets": [], "tool_policy": { "output": { "results": 1 } } }),
+                "tool_policy: output: unknown policy field `results`",
+            ),
+        ];
+        for (json, expected) in cases {
+            let path = write_config(&dir, json);
+            let err = ToolsConfig::from_file(&path)
+                .expect_err("invalid tool policy")
+                .to_string();
+            assert!(
+                err.starts_with(&format!("{}: {expected}", path.display())),
+                "{err}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("remove dir");
+    }
+
+    #[test]
+    fn tool_policy_is_not_merged_with_toolsets() {
+        let mut project: ToolsConfig = serde_json::from_value(serde_json::json!({
+            "tool_sets": [{ "type": "toolset_server", "server_url": "http://a", "id": "a" }],
+            "tool_policy": { "output": { "line_bytes": 1024 } },
+        }))
+        .expect("parse project config");
+        let user: ToolsConfig = serde_json::from_value(serde_json::json!({
+            "tool_sets": [
+                { "type": "toolset_server", "server_url": "http://other", "id": "a" },
+                { "type": "toolset_server", "server_url": "http://b", "id": "b" },
+            ],
+            "tool_policy": { "output": { "line_bytes": 4096 } },
+        }))
+        .expect("parse user config");
+        let project_policy = project.tool_policy.clone();
+        project.merge(user);
+        assert_eq!(
+            project.toolset_server_urls(),
+            [
+                ("http://a".to_owned(), Some("a".to_owned())),
+                ("http://b".to_owned(), Some("b".to_owned())),
+            ]
+        );
+        assert_eq!(project.tool_policy, project_policy);
     }
 }

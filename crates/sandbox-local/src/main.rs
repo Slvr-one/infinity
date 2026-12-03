@@ -21,6 +21,13 @@ struct Args {
     /// Defaults to `./sandbox` (relative to the working directory).
     #[arg(long)]
     metadata_dir: Option<std::path::PathBuf>,
+
+    /// Tool-output policy file (JSON, the shape of a RAP config's
+    /// `tool_policy`). Standalone, it sets the policy; under a daemon (which
+    /// passes its snapshot in `INFINITY_TOOL_POLICY_FILE`) it may only
+    /// narrow the inherited policy.
+    #[arg(long)]
+    policy_file: Option<std::path::PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -48,6 +55,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_writer(std::sync::Mutex::new(log_file))
         .with_ansi(false)
         .init();
+
+    // A configured policy that cannot be loaded stops startup (before the
+    // port is reported); it never falls back to defaults.
+    let tool_policy =
+        infinity_tool_output::load_server_policy_from_env(args.policy_file.as_deref())
+            .inspect_err(|e| tracing::error!("{e}"))?;
+    tracing::info!(
+        "effective tool policy: {}",
+        serde_json::to_string(tool_policy.policy()).expect("bug: ToolPolicy serializes to JSON")
+    );
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

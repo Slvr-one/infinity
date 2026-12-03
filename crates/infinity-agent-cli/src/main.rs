@@ -44,6 +44,11 @@ enum Commands {
         #[command(subcommand)]
         action: ProviderCommands,
     },
+    /// Tool settings
+    Tools {
+        #[command(subcommand)]
+        action: ToolsCommands,
+    },
     /// Update the CLI itself
     Update {
         /// Comma-separated list of features to pass to cargo install (overrides auto-detected features)
@@ -135,6 +140,24 @@ enum ProviderCommands {
     Update,
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum ToolsCommands {
+    /// Show the effective tool-output policy for a directory: each value
+    /// with its unit, source and ceiling, the config files consulted and the
+    /// tool servers it reaches. Starts no tools and makes no network or model
+    /// calls; exits with an error if the policy is invalid.
+    Policy {
+        /// Session working directory whose project config applies
+        /// (defaults to the current directory)
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     // Parse CLI arguments via clap.
@@ -212,6 +235,29 @@ async fn async_main(cli: Cli) -> Result<(), BoxError> {
                     install::run_update().await
                 }
             },
+            Commands::Tools {
+                action: ToolsCommands::Policy { cwd, json },
+            } => {
+                let cwd = match cwd {
+                    Some(cwd) => std::path::absolute(cwd)?,
+                    None => std::env::current_dir()?,
+                };
+                let report = infinity_daemon::config::tool_policy_report(
+                    &cwd,
+                    Some(&infinity_daemon::config::user_config_path()?),
+                    Some(&infinity_daemon::config::policy_snapshot_dir()?),
+                );
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", render_tool_policy(&report));
+                }
+                if report.valid {
+                    Ok(())
+                } else {
+                    Err("the tool policy is invalid".into())
+                }
+            }
             Commands::Provider { action } => match action {
                 ProviderCommands::Install {
                     id,
@@ -385,4 +431,97 @@ async fn run_direct(
     mgr.rap_manager.shutdown_all().await;
 
     res
+}
+
+/// Human-readable form of `infinity tools policy`.
+fn render_tool_policy(report: &infinity_daemon::config::ToolPolicyReport) -> String {
+    use infinity_daemon::config::PolicyDelivery;
+    use infinity_tool_output::fields::Unit;
+
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    line(format!("Tool policy for {}", report.cwd.display()));
+    line(String::new());
+    line("Sources (in precedence order):".to_owned());
+    line("  default  built-in proposed defaults".to_owned());
+    for source in &report.sources {
+        let state = match (source.exists, source.has_tool_policy) {
+            (false, _) => "absent",
+            (true, false) => "no tool_policy",
+            (true, true) => "tool_policy",
+        };
+        let authority = if source.kind == "project" {
+            "may only narrow"
+        } else {
+            "sets operator values"
+        };
+        line(format!(
+            "  {:<8} {} ({state}; {authority})",
+            source.kind,
+            source.path.display()
+        ));
+    }
+
+    if !report.fields.is_empty() {
+        line(String::new());
+        line("Effective values:".to_owned());
+        for field in &report.fields {
+            let unit = match field.unit {
+                Unit::Bytes => " bytes",
+                Unit::Lines => " lines",
+                Unit::Columns => " columns",
+                Unit::Entries => " entries",
+                Unit::Directories => " directory levels",
+                Unit::Milliseconds => " ms",
+                Unit::Seconds => " s",
+                Unit::Flag | Unit::FileNames | Unit::RelativePaths | Unit::Roots | Unit::Globs => {
+                    ""
+                }
+            };
+            let ceiling = if field.ceiling == field.value {
+                String::new()
+            } else {
+                format!(" (ceiling {}{unit})", field.ceiling)
+            };
+            line(format!(
+                "  {:<34} {}{unit}{ceiling}  [{}]",
+                field.path, field.value, field.source
+            ));
+        }
+    }
+
+    if !report.consumers.is_empty() {
+        line(String::new());
+        line("Tool servers:".to_owned());
+        for consumer in &report.consumers {
+            let delivery = match consumer.delivery {
+                PolicyDelivery::Snapshot => format!(
+                    "receives the policy snapshot in {}",
+                    infinity_tool_output::POLICY_FILE_ENV
+                ),
+                PolicyDelivery::AdmissionOnly => "history admission only".to_owned(),
+            };
+            line(format!(
+                "  {} ({}): {delivery}",
+                consumer.id.as_deref().unwrap_or("-"),
+                consumer.kind
+            ));
+        }
+    }
+    if let Some(dir) = &report.snapshot_dir {
+        line(String::new());
+        line(format!("Session snapshots: {}", dir.display()));
+    }
+
+    if !report.diagnostics.is_empty() {
+        line(String::new());
+        line("Diagnostics:".to_owned());
+        for diagnostic in &report.diagnostics {
+            line(format!("  {diagnostic}"));
+        }
+    }
+    out
 }

@@ -98,6 +98,7 @@ impl E2eHarness {
                 state_dir: state_dir.path().to_path_buf(),
                 callback_url,
                 user_rap_config: None,
+                tool_policy_dir: state_dir.path().join("policy"),
                 id_source: Arc::new(SequentialIdSource::new()),
             },
             providers,

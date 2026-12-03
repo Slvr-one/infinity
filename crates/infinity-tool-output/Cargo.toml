@@ -1,0 +1,20 @@
+[package]
+name = "infinity-tool-output"
+publish = true
+version = "0.1.0"
+documentation = "https://docs.rs/infinity-tool-output/"
+description = "Tool-output policy for Infinity: limits on model-facing tool results, their validation and precedence."
+edition = "2024"
+repository = { workspace = true }
+license = "Apache-2.0"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
