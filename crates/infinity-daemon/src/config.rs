@@ -24,6 +24,13 @@ pub fn policy_snapshot_dir() -> Result<PathBuf, BoxError> {
     Ok(home.join(".infinity").join("policy"))
 }
 
+/// The storage root for raw tool output retained for retrieval:
+/// `~/.infinity/outputs`. Never under a session's cwd.
+pub fn capture_root_dir() -> Result<PathBuf, BoxError> {
+    let home = dirs::home_dir().ok_or("could not determine home directory")?;
+    Ok(home.join(".infinity").join("outputs"))
+}
+
 pub fn load_config(path: &Path) -> Result<ToolsConfig, BoxError> {
     ToolsConfig::from_file(path)
 }

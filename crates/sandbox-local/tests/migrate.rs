@@ -104,6 +104,7 @@ async fn start_migration_server(
         sandbox_core::callback::PlainCallbackClient::new(),
         true,
         repo_root,
+        sandbox_core::server::OutputSettings::default(),
     );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

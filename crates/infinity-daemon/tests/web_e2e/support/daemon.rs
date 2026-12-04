@@ -94,6 +94,7 @@ pub(crate) async fn build_manager(
             callback_url,
             user_rap_config: None,
             tool_policy_dir: state_dir.join("policy"),
+            tool_output_dir: state_dir.join("outputs"),
             // Deterministic session/thread ids keep rendered ids (sidebar,
             // thread badges) byte-identical across runs for screenshots.
             id_source: Arc::new(SequentialIdSource::new()),

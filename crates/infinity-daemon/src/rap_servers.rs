@@ -35,7 +35,10 @@ use infinity_agent_core::tools::config::ToolSetConfig;
 use infinity_agent_core::tools::rap_tool::{
     RapInvocationParams, RapToolDescriptor, invoke_rap_tool,
 };
+use infinity_agent_core::tools::read_tool_output::ReadToolOutputTool;
 use infinity_protocol::DaemonMessage;
+use infinity_tool_output::ToolPolicy;
+use infinity_tool_output::capture::{CAPTURE_DIR_ENV, CaptureReader};
 use rap_client::http::{HttpClient, SimpleHttpClient};
 use rap_client::notifier::RapNotifier;
 use rap_protocol::ToolsetManifest;
@@ -52,11 +55,13 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// How to bring a configured RAP server up.
 enum ServerSpec {
     /// A command spawned as a child process (`RAP_EMBEDDED=1`), given the
-    /// session's effective tool-policy snapshot in `INFINITY_TOOL_POLICY_FILE`.
+    /// session's effective tool-policy snapshot in `INFINITY_TOOL_POLICY_FILE`
+    /// and the raw-output storage root in `INFINITY_TOOL_OUTPUT_DIR`.
     Command {
         command: String,
         cwd: PathBuf,
         policy_file: PathBuf,
+        capture_dir: PathBuf,
     },
     /// A stdio MCP server proxied behind an in-process RAP server. The proxy
     /// owns the child process; it is booted once and kept for the daemon's
@@ -148,12 +153,14 @@ impl ManagedRapServer {
                 command,
                 cwd,
                 policy_file,
+                capture_dir,
             } => {
                 tracing::info!(
                     "Booting RAP server for session {}: {command}",
                     self.session_id
                 );
-                let (child, port) = spawn_rap_server(command, cwd, policy_file).await?;
+                let (child, port) =
+                    spawn_rap_server(command, cwd, policy_file, capture_dir).await?;
                 (format!("http://127.0.0.1:{port}"), Some(child), None)
             }
             ServerSpec::Mcp { name, command, env } => {
@@ -290,7 +297,10 @@ pub async fn boot_migration_servers(
         &format!("migration-{}", uuid::Uuid::new_v4()),
         cwd,
         user_config_path,
-        &config::policy_snapshot_dir()?,
+        &ToolOutputDirs {
+            policy: config::policy_snapshot_dir()?,
+            captures: config::capture_root_dir()?,
+        },
     )?;
     let mut servers = Vec::new();
     for server in specs.servers {
@@ -347,11 +357,13 @@ pub fn migration_server_ports(servers: &[MigrationServer]) -> HashMap<String, u1
 /// report its port on stdout. Used both by the lazy per-session server
 /// management and by the eager migration boots above. The server receives
 /// the effective tool-policy snapshot's path in
-/// [`infinity_tool_output::POLICY_FILE_ENV`].
+/// [`infinity_tool_output::POLICY_FILE_ENV`] and the raw-output storage root
+/// in [`CAPTURE_DIR_ENV`].
 async fn spawn_rap_server(
     command: &str,
     cwd: &Path,
     policy_file: &Path,
+    capture_dir: &Path,
 ) -> Result<(tokio::process::Child, u16), BoxError> {
     use infinity_agent_core::tools::config::CommandServerReady;
     use std::process::Stdio;
@@ -364,6 +376,7 @@ async fn spawn_rap_server(
         .args(["-c", command])
         .env("RAP_EMBEDDED", "1")
         .env(infinity_tool_output::POLICY_FILE_ENV, policy_file)
+        .env(CAPTURE_DIR_ENV, capture_dir)
         .current_dir(&working_dir)
         // Ensure all children are in the the same process group. We will send SIGINT to the entire
         // group during shutdown.
@@ -463,8 +476,8 @@ pub struct SessionRapManager {
     conversation_store: PersistentConversationStore,
     session_store: SessionStoreHandle,
     user_rap_config: Option<PathBuf>,
-    /// Directory of the sessions' effective tool-policy snapshots.
-    tool_policy_dir: PathBuf,
+    /// Where session policy snapshots and raw-output captures live.
+    tool_output_dirs: ToolOutputDirs,
     /// Used to surface boot progress to the session's subscribers.
     subscriber_map: SubscriberMap,
     /// Sessions whose servers have been shut down at least once (observable
@@ -478,6 +491,7 @@ impl SessionRapManager {
         session_store: SessionStoreHandle,
         user_rap_config: Option<PathBuf>,
         tool_policy_dir: PathBuf,
+        tool_output_dir: PathBuf,
         subscriber_map: SubscriberMap,
     ) -> Self {
         Self {
@@ -485,7 +499,10 @@ impl SessionRapManager {
             conversation_store,
             session_store,
             user_rap_config,
-            tool_policy_dir,
+            tool_output_dirs: ToolOutputDirs {
+                policy: tool_policy_dir,
+                captures: tool_output_dir,
+            },
             subscriber_map,
             shutdown_log: Rc::new(std::cell::RefCell::new(Vec::new())),
         }
@@ -518,15 +535,17 @@ impl SessionRapManager {
         };
 
         let mut servers: Vec<Arc<ManagedRapServer>> = Vec::new();
+        let mut capture_page_bytes = None;
         match collect_server_specs(
             session_id,
             session_id.as_ref(),
             &cwd,
             self.user_rap_config.as_deref(),
-            &self.tool_policy_dir,
+            &self.tool_output_dirs,
         ) {
             Ok(specs) => {
                 self.info(session_id, specs.source_info);
+                capture_page_bytes = Some(specs.policy.capture.page_bytes);
                 for server in specs.servers {
                     servers.push(Arc::new(server));
                 }
@@ -570,6 +589,15 @@ impl SessionRapManager {
         tools.push(Rc::new(set_title_tool::SetTitleTool {
             conversation_store: self.conversation_store.clone(),
         }));
+        // Raw output retained by any of the session's tool servers is
+        // readable whether or not a sandbox toolset is configured. Without a
+        // valid policy there is no page ceiling, so the tool is withheld.
+        if let Some(page_bytes) = capture_page_bytes {
+            tools.push(Rc::new(ReadToolOutputTool {
+                reader: CaptureReader::new(&self.tool_output_dirs.captures),
+                page_bytes,
+            }));
+        }
 
         let extra_system_prompt = format!(
             "The user's current working directory is: {cwd:?}\n\n\
@@ -655,11 +683,22 @@ impl ThreadConfigSource<ChannelSender, SimpleHttpClient> for SessionRapManager {
     }
 }
 
+/// Where the daemon keeps tool-output state, outside any session's cwd.
+#[derive(Clone)]
+struct ToolOutputDirs {
+    /// Effective-policy snapshots (`~/.infinity/policy`).
+    policy: PathBuf,
+    /// The raw-output capture storage root (`~/.infinity/outputs`).
+    captures: PathBuf,
+}
+
 /// A session's configured servers, before booting.
 struct ServerSpecs {
     /// Which config source(s) were used, for display to subscribers.
     source_info: String,
     servers: Vec<ManagedRapServer>,
+    /// The session's effective tool policy.
+    policy: ToolPolicy,
     /// The effective tool-policy snapshot passed to command servers, when
     /// any are configured.
     snapshot: Option<PathBuf>,
@@ -668,24 +707,24 @@ struct ServerSpecs {
 /// Read the RAP configs for `cwd`, resolve the effective tool policy, and
 /// build the (un-booted) server handles. When command servers are
 /// configured, the policy is written as the snapshot
-/// `<policy_dir>/<snapshot_key>.json` they receive. An invalid tool policy
+/// `<dirs.policy>/<snapshot_key>.json` they receive. An invalid tool policy
 /// is an error: no servers start without a valid policy.
 fn collect_server_specs(
     session_id: &ThreadId<str>,
     snapshot_key: &str,
     cwd: &Path,
     user_config_path: Option<&Path>,
-    policy_dir: &Path,
+    dirs: &ToolOutputDirs,
 ) -> Result<ServerSpecs, BoxError> {
     let files = config::read_rap_config_files(cwd, user_config_path)?;
-    let policy = files.tool_policy()?;
+    let policy = files.tool_policy()?.policy().clone();
     let (source_info, merged) = files.into_merged();
     let tool_sets = merged.map(|c| c.tool_sets).unwrap_or_default();
 
     let snapshot = tool_sets
         .iter()
         .any(|ts| matches!(ts, ToolSetConfig::ToolsetCommand { .. }))
-        .then(|| infinity_tool_output::write_snapshot(policy_dir, snapshot_key, policy.policy()))
+        .then(|| infinity_tool_output::write_snapshot(&dirs.policy, snapshot_key, &policy))
         .transpose()?;
 
     let mut servers = Vec::new();
@@ -702,6 +741,7 @@ fn collect_server_specs(
                     policy_file: snapshot
                         .clone()
                         .expect("bug: a snapshot is written when command servers exist"),
+                    capture_dir: dirs.captures.clone(),
                 },
             ),
             ToolSetConfig::McpServer {
@@ -722,6 +762,7 @@ fn collect_server_specs(
     Ok(ServerSpecs {
         source_info,
         servers,
+        policy,
         snapshot,
     })
 }
@@ -742,14 +783,21 @@ mod tests {
     #[tokio::test]
     async fn tool_policy_snapshot_reaches_command_servers() {
         let root = tempfile::tempdir().expect("tempdir");
-        let policy_dir = root.path().join("home").join(".infinity").join("policy");
+        let dirs = ToolOutputDirs {
+            policy: root.path().join("home").join(".infinity").join("policy"),
+            captures: root.path().join("home").join(".infinity").join("outputs"),
+        };
+        let policy_dir = dirs.policy.clone();
         let seen = root.path().join("seen.json");
-        // A command server that records the policy it was given, then
-        // reports a port nothing listens on.
+        let seen_dir = root.path().join("seen-dir");
+        // A command server that records the policy and capture root it was
+        // given, then reports a port nothing listens on.
         let command = format!(
-            "cat \"${}\" > '{}'; echo '{{\"port\": 1}}'",
+            "cat \"${}\" > '{}'; printf '%s' \"${}\" > '{}'; echo '{{\"port\": 1}}'",
             infinity_tool_output::POLICY_FILE_ENV,
-            seen.display()
+            seen.display(),
+            CAPTURE_DIR_ENV,
+            seen_dir.display()
         );
         let cwd = project(
             root.path(),
@@ -759,19 +807,19 @@ mod tests {
             }),
         );
 
-        let specs = collect_server_specs(
-            &ThreadId::from("session-1"),
-            "session-1",
-            &cwd,
-            None,
-            &policy_dir,
-        )
-        .expect("collect server specs");
+        let specs =
+            collect_server_specs(&ThreadId::from("session-1"), "session-1", &cwd, None, &dirs)
+                .expect("collect server specs");
         assert_eq!(specs.snapshot, Some(policy_dir.join("session-1.json")));
+        assert_eq!(specs.policy.output.line_bytes, 512);
         specs.servers[0]
             .ensure_up()
             .await
             .expect_err("no manifest is served on port 1");
+        assert_eq!(
+            std::fs::read_to_string(&seen_dir).expect("capture dir recorded"),
+            dirs.captures.display().to_string()
+        );
 
         // The server's policy, loaded the way sandbox-local and the steering
         // server load it, equals `infinity tools policy` readback.
@@ -792,6 +840,10 @@ mod tests {
     fn tool_policy_invalid_project_refuses_tool_initialization() {
         let root = tempfile::tempdir().expect("tempdir");
         let policy_dir = root.path().join("policy");
+        let dirs = ToolOutputDirs {
+            policy: policy_dir.clone(),
+            captures: root.path().join("outputs"),
+        };
         let cwd = project(
             root.path(),
             json!({
@@ -799,15 +851,10 @@ mod tests {
                 "tool_policy": { "output": { "result_bytes": 131072 } },
             }),
         );
-        let err = collect_server_specs(
-            &ThreadId::from("session-1"),
-            "session-1",
-            &cwd,
-            None,
-            &policy_dir,
-        )
-        .err()
-        .expect("broadening project policy");
+        let err =
+            collect_server_specs(&ThreadId::from("session-1"), "session-1", &cwd, None, &dirs)
+                .err()
+                .expect("broadening project policy");
         assert!(
             err.to_string()
                 .contains("tool_policy.output.result_bytes: may only lower"),

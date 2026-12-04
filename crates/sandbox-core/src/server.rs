@@ -9,7 +9,8 @@ use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::Engine as _;
+use infinity_tool_output::ToolPolicy;
+use infinity_tool_output::capture::{CaptureOwner, CaptureStore, CaptureSummary, Stream};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
@@ -56,6 +57,7 @@ use crate::error::SandboxError;
 use crate::git;
 use crate::jj::run_jj;
 use crate::metadata::MetadataStore;
+use crate::read_file::{LineRange, ReadLimits, read_file_bounded};
 use crate::sandbox::{CloneContext, SandboxBackend};
 use crate::types::{
     CloneRepoArgs, CreateFileArgs, DescribeOverallChangesArgs, EditFileArgs, ExecuteCommandArgs,
@@ -66,7 +68,21 @@ use crate::types::{
 enum OutputEvent {
     Stdout(String),
     Stderr(String),
-    Exit(i32),
+    /// The exit code, and the raw-output capture's outcome when retention
+    /// is configured.
+    Exit(i32, Option<CaptureSummary>),
+}
+
+/// A command's raw-output capture, shared by its two pipe readers and
+/// finished by the exit waiter.
+type SharedCapture = Arc<std::sync::Mutex<Option<infinity_tool_output::capture::CaptureWriter>>>;
+
+fn capture_write(capture: Option<&SharedCapture>, stream: Stream, bytes: &[u8]) {
+    if let Some(capture) = capture
+        && let Some(writer) = capture.lock().expect("bug: capture lock poisoned").as_mut()
+    {
+        writer.write(stream, bytes);
+    }
 }
 
 type PendingTasks = Arc<Mutex<Vec<JoinHandle<()>>>>;
@@ -113,6 +129,18 @@ struct AppState<B: SandboxBackend, M: MetadataStore, C: CallbackClient> {
     repo_root: Option<PathBuf>,
     /// Reusable HTTP client for outbound requests (e.g. migration).
     http_client: reqwest::Client,
+    /// Tool-output policy and raw-output retention.
+    output: OutputSettings,
+}
+
+/// The tool-output policy a sandbox server applies and where it retains
+/// raw command output.
+#[derive(Debug, Clone, Default)]
+pub struct OutputSettings {
+    /// The server's effective tool-output policy.
+    pub policy: ToolPolicy,
+    /// Where `execute_command` output is retained; `None` retains nothing.
+    pub capture: Option<CaptureStore>,
 }
 
 /// Shared handle to pending background tasks and in-flight commands.
@@ -155,6 +183,7 @@ pub fn build_router<B, M, C>(
     callback_client: C,
     needs_migration: bool,
     repo_root: Option<PathBuf>,
+    output: OutputSettings,
 ) -> (Router, TaskTracker)
 where
     B: SandboxBackend + 'static,
@@ -180,6 +209,7 @@ where
         needs_migration,
         repo_root,
         http_client: reqwest::Client::new(),
+        output,
     });
 
     let router = Router::new()
@@ -1021,6 +1051,18 @@ async fn handle_execute_command_streaming_inner<
 
     let child_pid = spawned.child.id();
 
+    // Retain the exact raw output for later retrieval. Writing is
+    // best-effort and never changes what the command returns.
+    let capture: Option<SharedCapture> = state.output.capture.as_ref().map(|store| {
+        let owner = CaptureOwner {
+            thread_stack: chain.iter().map(ToString::to_string).collect(),
+            invocation: invocation.id.to_string(),
+        };
+        Arc::new(std::sync::Mutex::new(Some(
+            store.begin(owner, &state.output.policy.capture),
+        )))
+    });
+
     let stdout = spawned
         .child
         .stdout
@@ -1037,6 +1079,7 @@ async fn handle_execute_command_streaming_inner<
 
     // Spawn stdout reader
     let tx_out = tx.clone();
+    let capture_out = capture.clone();
     let out_handle = tokio::spawn(async move {
         let mut stdout = stdout;
         let mut buf = vec![0u8; 8192];
@@ -1044,6 +1087,7 @@ async fn handle_execute_command_streaming_inner<
             match stdout.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    capture_write(capture_out.as_ref(), Stream::Stdout, &buf[..n]);
                     let _ = tx_out.send(OutputEvent::Stdout(
                         String::from_utf8_lossy(&buf[..n]).to_string(),
                     ));
@@ -1054,6 +1098,7 @@ async fn handle_execute_command_streaming_inner<
 
     // Spawn stderr reader
     let tx_err = tx.clone();
+    let capture_err = capture.clone();
     let err_handle = tokio::spawn(async move {
         let mut stderr = stderr;
         let mut buf = vec![0u8; 8192];
@@ -1061,6 +1106,7 @@ async fn handle_execute_command_streaming_inner<
             match stderr.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    capture_write(capture_err.as_ref(), Stream::Stderr, &buf[..n]);
                     let _ = tx_err.send(OutputEvent::Stderr(
                         String::from_utf8_lossy(&buf[..n]).to_string(),
                     ));
@@ -1076,13 +1122,18 @@ async fn handle_execute_command_streaming_inner<
         let code = status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
         let _ = out_handle.await;
         let _ = err_handle.await;
-        let _ = tx.send(OutputEvent::Exit(code));
+        let summary = capture.and_then(|capture| {
+            let writer = capture.lock().expect("bug: capture lock poisoned").take();
+            writer.map(|writer| writer.finish())
+        });
+        let _ = tx.send(OutputEvent::Exit(code, summary));
     });
 
     // ── Phase 1: Wait up to 5 seconds for process completion ──
     let mut stdout_buf = String::new();
     let mut stderr_buf = String::new();
     let mut exit_code: Option<i32> = None;
+    let mut capture_summary: Option<CaptureSummary> = None;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
 
     loop {
@@ -1108,8 +1159,9 @@ async fn handle_execute_command_streaming_inner<
                 match event {
                     Some(OutputEvent::Stdout(s)) => stdout_buf.push_str(&s),
                     Some(OutputEvent::Stderr(s)) => stderr_buf.push_str(&s),
-                    Some(OutputEvent::Exit(code)) => {
+                    Some(OutputEvent::Exit(code, summary)) => {
                         exit_code = Some(code);
+                        capture_summary = summary;
                         break;
                     }
                     None => break,
@@ -1121,7 +1173,11 @@ async fn handle_execute_command_streaming_inner<
     if let Some(code) = exit_code {
         // Process finished within 5 seconds — return a normal tool_result.
         state.in_flight.lock().await.remove(&invocation.id);
-        let text = format_exec_output(&stdout_buf, &stderr_buf, code);
+        let mut text = format_exec_output(&stdout_buf, &stderr_buf, code);
+        if let Some(summary) = &capture_summary {
+            text.push('\n');
+            text.push_str(&summary.reference());
+        }
         let _ = state
             .backend
             .push_sandbox(&sandbox_dir, &invocation.group_id, None)
@@ -1220,7 +1276,7 @@ async fn handle_execute_command_streaming_inner<
                     Some(OutputEvent::Stdout(s) | OutputEvent::Stderr(s)) => {
                         accumulated.push_str(&s);
                     }
-                    Some(OutputEvent::Exit(code)) => {
+                    Some(OutputEvent::Exit(code, summary)) => {
                         state.in_flight.lock().await.remove(&invocation.id);
 
                         if accumulated.is_empty() {
@@ -1228,6 +1284,10 @@ async fn handle_execute_command_streaming_inner<
                         } else {
                           accumulated.push_str(&format!("\n[exit code: {code}]"));
                           }
+                        if let Some(summary) = summary {
+                            accumulated.push('\n');
+                            accumulated.push_str(&summary.reference());
+                        }
 
                           let _ = state.backend.push_sandbox(
                             &sandbox_dir,
@@ -1284,30 +1344,14 @@ async fn handle_execute_command_streaming_inner<
     }
 }
 
-/// Detect an image's MIME type from its leading magic bytes. Only formats
-/// commonly accepted by multimodal models are recognized. Content-based
-/// detection (rather than by file extension) means a mislabeled or
-/// extension-less file is still classified correctly.
-fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && bytes[0..4] == *b"RIFF" && bytes[8..12] == *b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
 async fn handle_read_file<B: SandboxBackend, M: MetadataStore, C: CallbackClient>(
     state: &AppState<B, M, C>,
     invocation: &RapInvocation,
 ) -> ContentResult {
     let args: ReadFileArgs = serde_json::from_value(invocation.arguments.clone())
         .map_err(|e| SandboxError::Other(format!("invalid arguments: {e}")))?;
+    let range = LineRange::from_args(&args)?;
+    let limits = ReadLimits::new(&state.output.policy);
 
     let (text, (display, content)) = with_sandbox(
         state,
@@ -1315,73 +1359,11 @@ async fn handle_read_file<B: SandboxBackend, M: MetadataStore, C: CallbackClient
         None,
         |sandbox_dir| async move {
             let file_path = sandbox_dir.join(&args.path);
-            let bytes = tokio::fs::read(&file_path)
-                .await
-                .map_err(SandboxError::Io)?;
-
-            // Detect images by content (not extension) so mislabeled or
-            // extension-less files are still classified correctly. Image
-            // files are returned as structured content so multimodal models
-            // can see them.
-            if let Some(media_type) = detect_image_media_type(&bytes) {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                let text = format!(
-                    "Read image file \"{}\" ({media_type}, {} bytes). The image is attached.",
-                    args.path,
-                    bytes.len()
-                );
-                // Image segment first for clients that can render it, with a
-                // text summary fallback for those that can't.
-                let display = vec![
-                    DisplaySegment::Image(rap_protocol::ImageContent {
-                        data: encoded.clone(),
-                        media_type: media_type.to_owned(),
-                    }),
-                    DisplaySegment::Text(format!(
-                        "Read image ({media_type}, {} bytes);",
-                        bytes.len()
-                    )),
-                ];
-                let content = vec![
-                    RapToolResultContent::Text { text: text.clone() },
-                    RapToolResultContent::Image {
-                        data: encoded,
-                        media_type: media_type.to_owned(),
-                    },
-                ];
-                return Ok((text, (Some(display), Some(content))));
-            }
-
-            let content = String::from_utf8(bytes)
-                .map_err(|e| SandboxError::Other(format!("file is not valid UTF-8: {e}")))?;
-
-            let lines: Vec<&str> = content.lines().collect();
-            let total_lines = lines.len();
-
-            let start = args.start_line.unwrap_or(1).max(1);
-            let end = args.end_line.unwrap_or(total_lines).min(total_lines);
-
-            if start > total_lines {
-                let msg = format!("File has {total_lines} lines, but start_line is {start}");
-                return Ok((msg.clone(), (Some(vec![DisplaySegment::Text(msg)]), None)));
-            }
-
-            let selected: Vec<String> = lines[start - 1..end]
-                .iter()
-                .enumerate()
-                .map(|(i, line)| format!("{:>4}  {}", start + i, line))
-                .collect();
-
-            let read_count = end - start + 1;
-            let display = vec![DisplaySegment::Text(format!("Read {} lines;", read_count))];
-
-            let text = format!(
-                "<file name=\"{}\" lines=\"{total_lines}\">\n{}\n</file>",
-                args.path,
-                selected.join("\n")
-            );
-
-            Ok((text, (Some(display), None)))
+            tokio::task::spawn_blocking(move || {
+                read_file_bounded(&file_path, &args.path, range, limits)
+            })
+            .await
+            .map_err(|e| SandboxError::Other(format!("read_file task failed: {e}")))?
         },
         false,
     )
@@ -2338,7 +2320,7 @@ fn build_manifest(endpoint: &str, needs_migration: bool) -> ToolsetManifest {
             },
             ToolDef {
                 name: "read_file".to_owned(),
-                description: "Read the content of a single file with optional line range specification. Returns the file content with line numbers. Use start_line and end_line to focus on specific sections of large files. Image files (PNG, JPEG, GIF, WebP) are detected by content and returned as an image attachment instead of text; line ranges are ignored for images.".to_owned(),
+                description: "Read part of a single file, with line numbers. Each call reads a bounded slice starting at the start line; the response states the lines it covers, whether the file continues and the next start_line to read on. Give start_line and end_line, or offset (the 1-indexed start line) and limit (the number of lines). Unknown arguments are rejected. Image files (PNG, JPEG, GIF, WebP) are detected by content and returned as an image attachment, or refused whole when larger than the image limit; line ranges are ignored for images.".to_owned(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -2353,12 +2335,21 @@ fn build_manifest(endpoint: &str, needs_migration: bool) -> ToolsetManifest {
                         "end_line": {
                             "type": "number",
                             "description": "Ending line number, 1-indexed, inclusive (optional)"
+                        },
+                        "offset": {
+                            "type": "number",
+                            "description": "Same as start_line: the 1-indexed line to start at (optional)"
+                        },
+                        "limit": {
+                            "type": "number",
+                            "description": "Maximum number of lines to return (optional; use instead of end_line)"
                         }
                     },
-                    "required": ["path"]
+                    "required": ["path"],
+                    "additionalProperties": false
                 }),
                 annotations: None,
-                display_script: Some(r#"let s = "Read " + args.path; if args.start_line != () { s += ":" + args.start_line; if args.end_line != () { s += "-" + args.end_line; } } s"#.to_owned()),
+                display_script: Some(r#"let s = "Read " + args.path; if args.start_line != () { s += ":" + args.start_line; if args.end_line != () { s += "-" + args.end_line; } } else if args.offset != () { s += ":" + args.offset; if args.limit != () { s += " (" + args.limit + " lines)"; } } s"#.to_owned()),
             },
             ToolDef {
                 name: "edit_file".to_owned(),

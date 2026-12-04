@@ -19,6 +19,8 @@
 //! snapshot file named by [`POLICY_FILE_ENV`]; servers load it with
 //! [`load_server_policy_from_env`].
 
+pub mod bytes;
+pub mod capture;
 pub mod fields;
 mod policy;
 mod resolve;

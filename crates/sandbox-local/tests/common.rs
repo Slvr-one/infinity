@@ -37,7 +37,14 @@ pub async fn start_test_server_sandboxed(metadata_dir: &Path, sandbox_enabled: b
 
     let backend = LocalBackend::new(sandbox_enabled);
     let metadata = FileMetadataStore::new(metadata_dir.to_path_buf());
-    let (app, _tracker) = build_router(backend, metadata, PlainCallbackClient::new(), false, None);
+    let (app, _tracker) = build_router(
+        backend,
+        metadata,
+        PlainCallbackClient::new(),
+        false,
+        None,
+        sandbox_core::server::OutputSettings::default(),
+    );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

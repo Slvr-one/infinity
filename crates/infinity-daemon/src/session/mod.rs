@@ -62,6 +62,10 @@ pub struct SessionManagerConfig {
     /// written for its command tool servers (`~/.infinity/policy` in
     /// production). Must not be under a session's cwd.
     pub tool_policy_dir: PathBuf,
+    /// The raw tool-output storage root that command tool servers write to
+    /// and `read_tool_output` reads (`~/.infinity/outputs` in production).
+    /// Must not be under a session's cwd.
+    pub tool_output_dir: PathBuf,
     /// Source of session/thread ids. Production uses random UUIDs
     /// ([`crate::ids::UuidIdSource`]); tests use
     /// [`crate::ids::SequentialIdSource`] so ids rendered in UIs are
@@ -136,6 +140,7 @@ impl SessionManager {
                 callback_url,
                 user_rap_config: Some(config::user_config_path()?),
                 tool_policy_dir: config::policy_snapshot_dir()?,
+                tool_output_dir: config::capture_root_dir()?,
                 id_source: Arc::new(crate::ids::UuidIdSource),
             },
             providers,
@@ -172,6 +177,7 @@ impl SessionManager {
             callback_url,
             user_rap_config,
             tool_policy_dir,
+            tool_output_dir,
             id_source,
         } = config;
         let catalog = Arc::new(ModelCatalog::new(providers, provider_failures).await?);
@@ -250,6 +256,7 @@ impl SessionManager {
             session_store.clone(),
             user_rap_config,
             tool_policy_dir,
+            tool_output_dir,
             subscriber_map.clone(),
         );
 

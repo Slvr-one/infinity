@@ -1,7 +1,7 @@
 use sandbox_core::callback::PlainCallbackClient;
 use sandbox_core::metadata::MetadataStore;
 use sandbox_core::sandbox::SandboxBackend;
-use sandbox_core::server::build_router;
+use sandbox_core::server::{OutputSettings, build_router};
 
 /// Run the sandbox RAP server locally with axum::serve.
 /// Uses graceful shutdown on Ctrl+C so that the backend's `Drop`
@@ -15,10 +15,18 @@ pub async fn run_server<B: SandboxBackend + 'static, M: MetadataStore + 'static>
     backend: B,
     metadata: M,
     port: u16,
+    output: OutputSettings,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let embedded = std::env::var("RAP_EMBEDDED").is_ok();
 
-    let (app, tracker) = build_router(backend, metadata, PlainCallbackClient::new(), true, None);
+    let (app, tracker) = build_router(
+        backend,
+        metadata,
+        PlainCallbackClient::new(),
+        true,
+        None,
+        output,
+    );
 
     // In embedded mode, ignore the requested port and let the OS assign one.
     let bind_port = if embedded { 0 } else { port };

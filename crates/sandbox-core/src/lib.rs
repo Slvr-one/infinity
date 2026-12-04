@@ -3,6 +3,7 @@ pub mod error;
 pub mod git;
 pub mod jj;
 pub mod metadata;
+pub mod read_file;
 pub mod sandbox;
 pub mod server;
 pub mod types;

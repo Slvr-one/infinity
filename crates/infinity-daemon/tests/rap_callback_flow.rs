@@ -50,6 +50,7 @@ async fn start_harness() -> Result<TestHarness, BoxError> {
             callback_url: callback_url.clone(),
             user_rap_config: None,
             tool_policy_dir: state_dir.path().join("policy"),
+            tool_output_dir: state_dir.path().join("outputs"),
             id_source: Arc::new(SequentialIdSource::new()),
         },
         vec![(

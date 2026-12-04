@@ -10,6 +10,7 @@ license = "Apache-2.0"
 
 [dependencies]
 rap-protocol = { path = "../rap-protocol", version = "^0.2.0" }
+infinity-tool-output = { path = "../infinity-tool-output", version = "^0.1.0" }
 base64 = "0.22"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -25,6 +26,9 @@ tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["signal"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process", "time"] }
 
 [lints]
 workspace = true

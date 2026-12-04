@@ -3010,10 +3010,13 @@ dependencies = [
 name = "infinity-tool-output"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]
@@ -4708,6 +4711,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "infinity-tool-output",
  "nix",
  "rap-protocol",
  "reqwest",

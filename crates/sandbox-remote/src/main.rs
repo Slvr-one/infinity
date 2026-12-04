@@ -72,7 +72,16 @@ async fn main() -> Result<(), lambda_extension::Error> {
     let metadata = DynamoMetadataStore::new(ddb_client, table_name);
     let callback_client = SigV4CallbackClient::new(&aws_config);
 
-    let (app, tracker) = build_router(backend, metadata, callback_client, false, None);
+    // The Lambda runtime has no local storage root for raw output, so it
+    // retains nothing and applies the default policy.
+    let (app, tracker) = build_router(
+        backend,
+        metadata,
+        callback_client,
+        false,
+        None,
+        sandbox_core::server::OutputSettings::default(),
+    );
 
     let (request_done_sender, request_done_receiver) = unbounded_channel::<()>();
 

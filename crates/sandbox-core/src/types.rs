@@ -128,8 +128,11 @@ pub struct ExecuteCommandArgs {
     pub additional_permissions: Option<Vec<String>>,
 }
 
-/// Input for the read_file tool.
+/// Input for the read_file tool. Unknown fields are rejected rather than
+/// silently ignored, so a caller using another tool's argument names learns
+/// that its range was not applied.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReadFileArgs {
     /// Path to the file to read, relative to the repository root.
     pub path: String,
@@ -137,6 +140,11 @@ pub struct ReadFileArgs {
     pub start_line: Option<usize>,
     /// Optional ending line number (1-indexed, inclusive).
     pub end_line: Option<usize>,
+    /// Alias of `start_line` (1-indexed), for callers that use
+    /// `offset`/`limit` names.
+    pub offset: Option<usize>,
+    /// Maximum number of lines to return, counted from the start line.
+    pub limit: Option<usize>,
 }
 
 /// Input for the edit_file tool.

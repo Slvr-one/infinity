@@ -5,6 +5,9 @@ use sandbox_local::backend::LocalBackend;
 use sandbox_local::metadata::FileMetadataStore;
 use sandbox_local::server::run_server;
 
+use infinity_tool_output::capture::{CAPTURE_DIR_ENV, CaptureStore, default_capture_root};
+use sandbox_core::server::OutputSettings;
+
 #[derive(Parser)]
 #[command(about = "Local sandbox RAP server")]
 struct Args {
@@ -28,6 +31,12 @@ struct Args {
     /// narrow the inherited policy.
     #[arg(long)]
     policy_file: Option<std::path::PathBuf>,
+
+    /// Storage root for retained raw command output. Defaults to
+    /// `$INFINITY_TOOL_OUTPUT_DIR` (set by the daemon), then
+    /// `~/.infinity/outputs`.
+    #[arg(long)]
+    capture_dir: Option<std::path::PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -66,12 +75,51 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         serde_json::to_string(tool_policy.policy()).expect("bug: ToolPolicy serializes to JSON")
     );
 
+    let output = OutputSettings {
+        capture: open_capture_store(args.capture_dir, tool_policy.policy()),
+        policy: tool_policy.policy().clone(),
+    };
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let backend = LocalBackend::new(args.enable_sandbox);
             let metadata = FileMetadataStore::new(metadata_dir);
-            run_server(backend, metadata, args.port).await
+            run_server(backend, metadata, args.port, output).await
         })
+}
+
+/// Open the raw-output capture store, or run without retention (with a
+/// logged diagnostic) when it is disabled or cannot be opened.
+fn open_capture_store(
+    flag: Option<std::path::PathBuf>,
+    policy: &infinity_tool_output::ToolPolicy,
+) -> Option<CaptureStore> {
+    if !policy.capture.enabled {
+        tracing::info!("raw output retention is disabled by policy");
+        return None;
+    }
+    let root = flag
+        .or_else(|| std::env::var_os(CAPTURE_DIR_ENV).map(std::path::PathBuf::from))
+        .or_else(default_capture_root);
+    let Some(root) = root else {
+        tracing::error!("raw output retention is off: no capture directory and no HOME");
+        return None;
+    };
+    let store = match CaptureStore::open(&root, &policy.capture) {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::error!("raw output retention is off: {e}");
+            return None;
+        }
+    };
+    match store.reconcile() {
+        Ok(report) => tracing::info!("capture store {}: {report:?}", root.display()),
+        Err(e) => tracing::error!(
+            "capture store {}: reconciliation failed: {e}",
+            root.display()
+        ),
+    }
+    Some(store)
 }
